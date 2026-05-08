@@ -1,0 +1,854 @@
+//Mechatronics Design G-10 Phase C Code
+//Hunter Peeters, Osten Conville, Jarrett Allan
+
+//Version Comments
+//3.0 removes stops in turns and implements a far to close wall follow method
+//4.0 added obstacle detection and dealing with obstacles
+//4.1 updated dealing with obstacles as half of the routine was missing. Fixed the second half of the main (for the journey back).
+//4.2 Not really sure what happened for that
+//4.3 Updates the Ninety Turns because of obstacles (30 deg, straight, 60 deg). Also changed the safety after a turn to be a blind straight for 50mm then follow for 50mm
+//4.4 Updated everything so count increments the entire time, instead of resetting to 0 after we collect the miner. Makes some of the functions easier to implement
+//Final Updated some pulse counts when returning: in the one off straights and the turns
+
+#include <Servo.h>
+#include <math.h>
+
+//Arrays to store which wall is to be followed, and the turn seqeunce of the robot to rescue the miner
+//This must be carefully setup. CAREFUL
+//0 = left, 1 = right, 2 = Left U Turn, 3 = Right U Turn
+unsigned int follow[] = {0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1};
+unsigned int turn[]  =  {1, 1, 1, 1, 3, 0, 0, 2, 1, 1, 2, 0, 0, 0, 0};
+//Variables to store the path length going and the path length returning
+unsigned int pathLength = 8;
+unsigned int pathLengthInv = 7;
+//index variable for arrays
+unsigned int count = 0;
+//Point at which we enter the ramp. If we start at the bottom then swap all the < for > when comparing to the levelSwitch variable
+int levelSwitch = 1;
+int levelSwitchInv = 12;
+
+//Other adjustable variables
+float cruisingSpeed = 55; //pwm for cruising
+float minWallDistanceLeft = 70; //Wall distance to maintain for straight line driving, left
+float minWallDistanceRight = 70; //Wall distance to maintain for straight line driving, right
+//PID gains for wall following
+float kp_left = 2;
+float ki_IRSensor = 0;
+float kd_left = 15;
+float kp_right = 2;
+float kd_right = 15;
+
+//Important notes on the relationships between the motors, wheels and gear boxes
+// pulse to lin distance = 0.2149mm per pulse
+
+//Motor Wiring
+// Black = Motor -
+// Red = Motor +
+// Yellow = Encoder +
+// Green = Encoder -
+// Blue = Encoder Output Phase A
+
+//variables to store appropriate sensor, motor and servo pins
+const int leftEncoderPin = 2;
+const int rightEncoderPin = 3 ;
+const int leftMotorPin = 7;
+const int leftPWM = 6;
+const int rightPWM = 5;
+const int rightMotorPin = 4;
+const int rGrip = 10;
+const int lGrip = 11;
+const int fProxIR = 12;
+const int bProxIR = 21;
+const int lTrig = 22;
+const int lEcho = 24;
+const int rTrig = 26;
+const int rEcho = 28;
+Servo rServo, lServo;
+
+//Variables to hold sensor distances
+float LSS_distance, RSS_distance, FSS_distance, BSS_distance; //left side, right side front and bottom sensor distances
+
+//Driving and steering variables
+float current_time, elapsed_time, cumError; //For Integral gain (not used)
+float previous_time = 0; //For Integral gain (not used)
+float leftEncoderPulses, rightEncoderPulses; //Stores number of left and right encoder pulses
+float lastError, rateError; // For Derivative gain
+float leftCurrentSpeed, rightCurrentSpeed; //variable to hold control for left and right wheel speed
+float Error; //variable to hold left and right wheel speed error
+float leftNewSpeed, rightNewSpeed; //variable to hold new left and right wheel speed
+
+//Ultrasonic variables
+float duration;
+float distance;
+
+//Function to return Ultrasonic Readings in mm
+float uReading (int TRIG, int ECHO) {
+  digitalWrite(TRIG, LOW);
+  delayMicroseconds(5);
+  digitalWrite(TRIG, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG, LOW);
+  duration = pulseIn(ECHO, HIGH);
+  distance = duration * 0.3435 / 2;
+  return distance;
+}
+
+//Function to record left pulses
+void recordLeftEncoderPulse() {
+  leftEncoderPulses++;
+}
+
+//Function to record right pulses
+void recordRightEncoderPulse() {
+  rightEncoderPulses++;
+}
+
+//Function to keep the robot centered between the walls of the maze. It utilises the left IR to follow the wall
+void leftFollow() {
+  //Check side ultrasonic sensor first
+  //Average out ultrasonic sensor value
+  LSS_distance = 0;
+  for (int x = 0; x < 3; x++) {
+    LSS_distance += uReading(lTrig, lEcho); //Read sensor value and add to total
+    delay(1);
+  }
+
+  //Implement PID to control wheel speed when following wall
+  Error = minWallDistanceLeft - LSS_distance / 3;
+  current_time = millis();
+  elapsed_time = current_time - previous_time;
+  cumError += Error * elapsed_time;
+  rateError = (Error - lastError) / elapsed_time;
+  leftNewSpeed = cruisingSpeed + (kp_left * Error) + (ki_IRSensor * cumError) + (kd_left * rateError);
+  rightNewSpeed = cruisingSpeed - (kp_left * Error) - (ki_IRSensor * cumError) - (kd_left * rateError);
+
+  //Safety settings for motor speed
+  if (leftNewSpeed > 108) {
+    leftNewSpeed = 108;
+  }
+  if (leftNewSpeed < 0) {
+    leftNewSpeed = 0;
+  }
+  if (rightNewSpeed > 108) {
+    rightNewSpeed = 108;
+  }
+  if (rightNewSpeed < 0) {
+    rightNewSpeed = 0;
+  }
+
+  //Write new speed to motors
+  analogWrite(leftPWM, leftNewSpeed);
+  analogWrite(rightPWM, rightNewSpeed);
+
+  //Save Variables
+  previous_time = current_time;
+  lastError = Error;
+}
+
+
+//Function to keep the robot centered between the walls of the maze. It utilises the left IR to follow the wall
+void rightFollow() {
+  //Check side ultrasonic sensor first
+  //Average out ultrasonic sensor value
+  RSS_distance = 0;
+  for (int x = 0; x < 3; x++) {
+    RSS_distance += uReading(rTrig, rEcho);//Read sensor value and add to total
+    delay(1);
+  }
+  //Implement PID to control wheel speed when following wall
+  Error = minWallDistanceRight - RSS_distance / 3;
+  current_time = millis();
+  elapsed_time = current_time - previous_time;
+  cumError += Error * elapsed_time;
+  rateError = (Error - lastError) / elapsed_time;
+  leftNewSpeed = cruisingSpeed - (kp_right * Error) - (ki_IRSensor * cumError) - (kd_right * rateError);
+  rightNewSpeed = cruisingSpeed + (kp_right * Error) + (ki_IRSensor * cumError) + (kd_right * rateError);
+
+  //Safety settings for motor speed
+  if (leftNewSpeed > 108) {
+    leftNewSpeed = 108;
+  }
+  if (leftNewSpeed < 0) {
+    leftNewSpeed = 0;
+  }
+  if (rightNewSpeed > 108) {
+    rightNewSpeed = 108;
+  }
+  if (rightNewSpeed < 0) {
+    rightNewSpeed = 0;
+  }
+
+  //Write new speed to motors
+  analogWrite(leftPWM, leftNewSpeed);
+  analogWrite(rightPWM, rightNewSpeed);
+
+  //Save Variables
+  previous_time = current_time;
+  lastError = Error;
+}
+
+//Left Turn 90
+void leftNinety() {
+  //Used if close following on turns
+  if ((count < levelSwitch) || (count > levelSwitchInv)) {
+    //stop
+    analogWrite(leftPWM, 0);
+    analogWrite(rightPWM, 0);
+    delay(100);
+    //Reverse this for a lil bit
+    leftEncoderPulses = 0;
+    rightEncoderPulses = 0;
+    digitalWrite(leftMotorPin, HIGH);
+    digitalWrite(rightMotorPin, LOW);
+    delay(101);
+    analogWrite(leftPWM, cruisingSpeed);
+    analogWrite(rightPWM, cruisingSpeed);
+    while (rightEncoderPulses < 75 || leftEncoderPulses < 75) {
+      Serial.println(rightEncoderPulses);
+      Serial.println(leftEncoderPulses);
+    }
+    //Stop
+    analogWrite(leftPWM, 0);
+    analogWrite(rightPWM, 0);
+    delay(500);
+    digitalWrite(leftMotorPin, LOW);
+    digitalWrite(rightMotorPin, HIGH);
+    delay(300);
+    leftEncoderPulses = 0;
+    rightEncoderPulses = 0;
+    //Turn 30 deg
+    while (rightEncoderPulses < 227) {
+      analogWrite(rightPWM, cruisingSpeed);
+      analogWrite(leftPWM, 0);
+      Serial.println(rightEncoderPulses);
+    }
+    //Special turns. Can be set based on maze layout
+    unsigned int x = 0;
+    if (count == 13) {
+      x = 170;
+    }
+    if (count == 14) {
+      x = 95;
+    }
+    leftEncoderPulses = 0;
+    rightEncoderPulses = 0;
+    //Drive straight
+    while (leftEncoderPulses < x || rightEncoderPulses < x) {
+      analogWrite(leftPWM, cruisingSpeed);
+      analogWrite(rightPWM, cruisingSpeed);
+      Serial.println(rightEncoderPulses);
+    }
+    leftEncoderPulses = 0;
+    rightEncoderPulses = 0;
+    //Turn 60 Deg
+    while (rightEncoderPulses < 453) {
+      analogWrite(rightPWM, cruisingSpeed);
+      analogWrite(leftPWM, 0);
+      Serial.println(rightEncoderPulses);
+    }
+  }
+  //Used if we are not close following on turns
+  else {
+    leftEncoderPulses = 0;
+    rightEncoderPulses = 0;
+    //Turn 90 deg
+    while (rightEncoderPulses < 680) {
+      analogWrite(leftPWM, 0);
+      analogWrite(rightPWM, cruisingSpeed);
+      Serial.println(rightEncoderPulses);
+    }
+  }
+}
+
+//Right Turn 90
+void rightNinety() {
+  //Used if close following on turns
+  if ((count < levelSwitch) || (count > levelSwitchInv)) {
+    //stop
+    analogWrite(leftPWM, 0);
+    analogWrite(rightPWM, 0);
+    delay(100);
+    //Reverse this for a lil bit
+    leftEncoderPulses = 0;
+    rightEncoderPulses = 0;
+    digitalWrite(leftMotorPin, HIGH);
+    digitalWrite(rightMotorPin, LOW);
+    delay(101);
+    analogWrite(leftPWM, cruisingSpeed);
+    analogWrite(rightPWM, cruisingSpeed);
+    while (rightEncoderPulses < 75 || leftEncoderPulses < 75) {
+      Serial.println(rightEncoderPulses);
+      Serial.println(leftEncoderPulses);
+    }
+    //Stop
+    analogWrite(leftPWM, 0);
+    analogWrite(rightPWM, 0);
+    delay(500);
+    digitalWrite(leftMotorPin, LOW);
+    digitalWrite(rightMotorPin, HIGH);
+    delay(300);
+    leftEncoderPulses = 0;
+    rightEncoderPulses = 0;
+    //Turn 30 deg
+    while (leftEncoderPulses < 212) {
+      analogWrite(leftPWM, cruisingSpeed);
+      analogWrite(rightPWM, 0);
+      Serial.println(leftEncoderPulses);
+    }
+    leftEncoderPulses = 0;
+    rightEncoderPulses = 0;
+    //Drive straight
+    while (leftEncoderPulses < 60 || rightEncoderPulses < 60) {
+      analogWrite(leftPWM, cruisingSpeed);
+      analogWrite(rightPWM, cruisingSpeed);
+      Serial.println(rightEncoderPulses);
+    }
+    leftEncoderPulses = 0;
+    rightEncoderPulses = 0;
+    //Turn 60 Deg
+    while (leftEncoderPulses < 480) {
+      analogWrite(leftPWM, cruisingSpeed);
+      analogWrite(rightPWM, 0);
+      Serial.println(leftEncoderPulses);
+    }
+  }
+  //Used if we are not close following on turns
+  else {
+    leftEncoderPulses = 0;
+    rightEncoderPulses = 0;
+    //Turn 90 Deg
+    while (leftEncoderPulses < 635) {
+      analogWrite(leftPWM, cruisingSpeed);
+      analogWrite(rightPWM, 0);
+      Serial.println(leftEncoderPulses);
+    }
+  }
+}
+
+//Right Turn 180
+void rightUTurn () {
+  leftEncoderPulses = 0;
+  rightEncoderPulses = 0;
+  //Turn 90 deg
+  while (leftEncoderPulses < 680) {
+    analogWrite(leftPWM, cruisingSpeed);
+    analogWrite(rightPWM, 0);
+    Serial.println(leftEncoderPulses);
+  }
+  leftEncoderPulses = 0;
+  rightEncoderPulses = 0;
+  //Drive straight
+  //Distance depends on if the robot is within the maze or moving from ramp to maze
+  unsigned int x = 0;
+  if (count == 4) {
+    x = 85;
+  }
+  else {
+    x = 0;
+  }
+  while (rightEncoderPulses < (441 + x) || rightEncoderPulses < (441 + x)) {
+    analogWrite(leftPWM, cruisingSpeed);
+    analogWrite(rightPWM, cruisingSpeed);
+    Serial.println(rightEncoderPulses);
+  }
+  leftEncoderPulses = 0;
+  rightEncoderPulses = 0;
+  //Turn 90 Deg
+  while (leftEncoderPulses < 635) {
+    analogWrite(leftPWM, cruisingSpeed);
+    analogWrite(rightPWM, 0);
+    Serial.println(leftEncoderPulses);
+  }
+}
+
+//Left Turn 180
+void leftUTurn () {
+  leftEncoderPulses = 0;
+  rightEncoderPulses = 0;
+  //Turn 90 Deg
+  while (rightEncoderPulses < 680) {
+    analogWrite(leftPWM, 0);
+    analogWrite(rightPWM, cruisingSpeed);
+    Serial.println(rightEncoderPulses);
+  }
+  leftEncoderPulses = 0;
+  rightEncoderPulses = 0;
+  //Drive straight
+  //Distance depends on if the robot is within the maze or moving from ramp to maze
+  unsigned int x = 0;
+  if (count == 10) {
+    x = 180;
+  }
+  else {
+    x = 0;
+  }
+  while (rightEncoderPulses < (441 + x) || rightEncoderPulses < (441 + x)) {
+    analogWrite(leftPWM, cruisingSpeed);
+    analogWrite(rightPWM, cruisingSpeed);
+    Serial.println(rightEncoderPulses);
+  }
+  leftEncoderPulses = 0;
+  rightEncoderPulses = 0;
+  //Turn 90 Deg
+  while (rightEncoderPulses < 640) {
+    analogWrite(leftPWM, 0);
+    analogWrite(rightPWM, cruisingSpeed);
+    Serial.println(leftEncoderPulses);
+  }
+}
+
+void minerGraspEh () {
+  //Open grippers
+  rServo.write(145);
+  lServo.write(35);
+  //Drive straight to get between walls
+  leftEncoderPulses = 0;
+  rightEncoderPulses = 0;
+  while (rightEncoderPulses < 250 || leftEncoderPulses < 250 ) {
+    analogWrite(leftPWM, cruisingSpeed);
+    analogWrite(rightPWM, cruisingSpeed);
+    Serial.println(rightEncoderPulses);
+  }
+  BSS_distance = 0;
+  //Drive straight up till detecting the miner
+  while (BSS_distance < 2) {
+    BSS_distance = 3;
+    for (int i = 0; i < 3; i++) {
+      BSS_distance -= digitalRead(bProxIR);
+      delay(1);
+    }
+    rightFollow();
+  }
+  leftEncoderPulses = 0;
+  rightEncoderPulses = 0;
+  //Drive till the miner is reached
+  while (rightEncoderPulses < 209 || leftEncoderPulses < 209) {
+    rightFollow();
+    Serial.println(rightEncoderPulses);
+  }
+  //Stop
+  analogWrite(leftPWM, 0);
+  analogWrite(rightPWM, 0);
+  //We're at the miner, YAY!!!
+  //Close grippers
+  rServo.write(180);
+  lServo.write(0);
+  delay(1000);
+  //Start Driving again
+  //Drive until wall is detected
+  //Then turn right
+  FSS_distance = 0;
+  while (FSS_distance < 2) {
+    FSS_distance = 3;
+    for (int i = 0; i < 3; i++) {
+      FSS_distance -= digitalRead(fProxIR);
+      delay(1);
+    }
+    analogWrite(leftPWM, cruisingSpeed);
+    analogWrite(rightPWM, cruisingSpeed);
+  }
+  rightNinety();
+}
+
+//Function to deal with obstacles when they are detected
+void obstacle ()
+{
+  //While the grippers are open
+  //Ensures the miner does not set off the obstacle routine
+  if ((rServo.read() == 155) && (lServo.read() == 25)) {
+    //stop
+    analogWrite(leftPWM, 0);
+    analogWrite(rightPWM, 0);
+    delay(100);
+    //Reverse for a lil bit
+    leftEncoderPulses = 0;
+    rightEncoderPulses = 0;
+    digitalWrite(leftMotorPin, HIGH);
+    digitalWrite(rightMotorPin, LOW);
+    delay(101);
+    analogWrite(leftPWM, cruisingSpeed);
+    analogWrite(rightPWM, cruisingSpeed);
+    while (rightEncoderPulses < 100 || leftEncoderPulses < 100) {
+      Serial.println(rightEncoderPulses);
+      Serial.println(leftEncoderPulses);
+    }
+    //Stop
+    analogWrite(leftPWM, 0);
+    analogWrite(rightPWM, 0);
+    delay(500);
+    //Check which way to orient the grippers
+    if (follow[count] == 0) {
+      rServo.write(180);
+      lServo.write(25);
+    }
+    else {
+      rServo.write(155);
+      lServo.write(0);
+    }
+    //Drive forward
+    digitalWrite(leftMotorPin, LOW);
+    digitalWrite(rightMotorPin, HIGH);
+    delay(300);
+    analogWrite(leftPWM, cruisingSpeed);
+    analogWrite(rightPWM, cruisingSpeed);
+    while (rightEncoderPulses < 808 || leftEncoderPulses < 808) {//music jokes :)
+      if (follow[count] == 0) {
+        leftFollow();
+      }
+      else {
+        rightFollow();
+      }
+      Serial.println(rightEncoderPulses);
+      Serial.println(leftEncoderPulses);
+    }
+    //Stop
+    analogWrite(leftPWM, 0);
+    analogWrite(rightPWM, 0);
+    delay(300);
+    //Open grippers
+    rServo.write(145);
+    lServo.write(35);
+    delay(500);
+    //Close grippers
+    rServo.write(180);
+    lServo.write(0);
+    delay(300);
+    //Drive forward again
+    leftEncoderPulses = 0;
+    rightEncoderPulses = 0;
+    analogWrite(leftPWM, cruisingSpeed);
+    analogWrite(rightPWM, cruisingSpeed);
+    while (rightEncoderPulses < 200 || leftEncoderPulses < 200) {
+      if (follow[count] == 0) {
+        leftFollow();
+      }
+      else {
+        rightFollow();
+      }
+      Serial.println(rightEncoderPulses);
+      Serial.println(leftEncoderPulses);
+    }
+    //Stop
+    analogWrite(leftPWM, 0);
+    analogWrite(rightPWM, 0);
+    //Open grippers
+    rServo.write(155);
+    lServo.write(25);
+    delay(300);
+    BSS_distance = 1;
+    //Drive forward again
+    analogWrite(leftPWM, cruisingSpeed);
+    analogWrite(rightPWM, cruisingSpeed);
+  }
+}
+
+void setup() {
+  Serial.begin(9600);
+  pinMode(rightPWM, OUTPUT);
+  pinMode(leftPWM, OUTPUT);
+  pinMode(rightMotorPin, OUTPUT);
+  pinMode(leftMotorPin, OUTPUT);
+
+  //initialize servos to 25°
+  rServo.attach(lGrip);
+  lServo.attach(rGrip);
+  rServo.write(155);
+  lServo.write(25);
+
+  //Setup ultrasonic sensor pin modes
+  pinMode(lTrig, OUTPUT);
+  pinMode(lEcho, INPUT);
+  pinMode(rTrig, OUTPUT);
+  pinMode(rEcho, INPUT);
+  pinMode(bProxIR, INPUT);
+  pinMode(fProxIR, INPUT);
+
+  attachInterrupt(digitalPinToInterrupt(leftEncoderPin), recordLeftEncoderPulse, RISING); //use interrupt to record left encoder pulse
+  attachInterrupt(digitalPinToInterrupt(rightEncoderPin), recordRightEncoderPulse, RISING); //use interrupt to record right encoder pulse
+}
+
+//-----------------------------------------------------------------------------------------------------------------------------------------
+void loop() {
+  delay(3000); // Give Jarrett some time to set the thing down
+  //Start motors in forward direction
+  digitalWrite(leftMotorPin, LOW);
+  analogWrite(leftPWM, cruisingSpeed);
+  digitalWrite(rightMotorPin, HIGH);
+  analogWrite(rightPWM, cruisingSpeed);
+  previous_time = millis();
+  //Rdefine wall distance cause close folowing to avoid obstacles
+  minWallDistanceRight = 45;
+  minWallDistanceLeft = 45;
+  //Check which wall to follow
+  if (follow[count] == 0) {
+    leftFollow();
+  }
+  else {
+    rightFollow();
+  }
+
+  //Continue looping through array until all turns completed (up to miner)
+  while (count < pathLength) {
+    //Get front sensor readings and see if a turn has been reached
+    FSS_distance = 3;
+    BSS_distance = 3;
+    for (int i = 0; i < 3; i++) {
+      FSS_distance -= digitalRead(fProxIR);
+      delay(1);
+    }
+
+    //One off case for bottom of ramp
+    if (count == 4) {
+      leftEncoderPulses = 0;
+      while (leftEncoderPulses < 1842) {
+        if (follow[count] == 0) {
+          leftFollow();
+        }
+        else {
+          rightFollow();
+        }
+        Serial.println(leftEncoderPulses);
+      }
+      FSS_distance = 3;
+    }
+
+    //Decide which turn to do if a turn is detected
+    if (FSS_distance > 1) {
+      //Close grippers
+      rServo.write(180);
+      lServo.write(0);
+      leftEncoderPulses = 0;
+      rightEncoderPulses = 0;
+      //Drive straight for a bit due to sensor calibration
+      while (leftEncoderPulses < 150 || rightEncoderPulses < 150) {
+        if (follow[count] == 0) {
+          leftFollow();
+        }
+        else {
+          rightFollow();
+        }
+      }
+      //COmplete the specified turn
+      if (turn[count] == 0) {
+        Serial.println("Left 90");
+        leftNinety();
+      }
+      if (turn[count] == 1) {
+        Serial.println("Right 90");
+        rightNinety();
+      }
+      if (turn[count] == 2) {
+        Serial.println("Left 180");
+        leftUTurn();
+      }
+      if (turn[count] == 3) {
+        Serial.println("Right 180");
+        rightUTurn();
+      }
+      cumError = 0;
+      rateError = 0;
+      previous_time = millis();
+      leftEncoderPulses = 0;
+      rightEncoderPulses = 0;
+
+      //Check if the wall follow distance needs to change
+      if (count < levelSwitch) {
+        minWallDistanceRight = 45;
+        minWallDistanceLeft = 45;
+      }
+      else {
+        minWallDistanceRight = 70;
+        minWallDistanceLeft = 70;
+      }
+      //Follow the wall after the turn to create a safety buffer if a crash occurs
+      if (count < pathLength - 1) {
+        leftEncoderPulses = 0;
+        rightEncoderPulses = 0;
+        while (leftEncoderPulses < 366 || rightEncoderPulses < 366) {
+          if (follow[count] == 0) {
+            leftFollow();
+          }
+          else {
+            rightFollow();
+          }
+          Serial.println(leftEncoderPulses);
+        }
+        //Open grippers
+        rServo.write(155);
+        lServo.write(25);
+        leftEncoderPulses = 0;
+        rightEncoderPulses = 0;
+        //Continue the safety buffer a little further
+        while (leftEncoderPulses < 100 || rightEncoderPulses < 100) {
+          if (follow[count] == 0) {
+            leftFollow();
+          }
+          else {
+            rightFollow();
+          }
+          Serial.println(leftEncoderPulses);
+        }
+      }
+      //Move to the next value in the follow and turn arrays
+      count++;
+    }
+    //If turn is not detected, just wall follow
+    else {
+      if (follow[count] == 0) {
+        leftFollow();
+      }
+      else {
+        rightFollow();
+      }
+    }
+    //Obstacle detection
+    if ((count < levelSwitch + 1)) {
+      for (int i = 0; i < 3; i++) {
+        BSS_distance -= digitalRead(bProxIR);
+        delay(1);
+      }
+      if (BSS_distance > 1) {
+        obstacle();
+      }
+    }
+  }
+
+  //---------------------------------------------------------------------------------------------------------------------------------
+  //Complete miner grasp function
+  minerGraspEh();
+  previous_time = millis();
+  count++;
+
+  //Begin wall following again
+  if (follow[count] == 0) {
+    leftFollow();
+  }
+  else {
+    rightFollow();
+  }
+
+  //Continue looping through array until all turns completed (from miner to end of maze)
+  while (count < (pathLengthInv + pathLength)) {
+    //Get front sensor readings and see if a turn has been reached
+    FSS_distance = 3;
+    for (int i = 0; i < 3; i++) {
+      FSS_distance -= digitalRead(fProxIR);
+      delay(1);
+    }
+    //Adds extra power to get up the hill
+    if (count == 12 || count == 13) {
+      cruisingSpeed = 85;
+    }
+    else {
+      cruisingSpeed = 55;
+    }
+    //One off case for bottom of ramp
+    if (count == 10) {
+      leftEncoderPulses = 0;
+      rightEncoderPulses = 0;
+      while (leftEncoderPulses < 558 || rightEncoderPulses < 558) {
+        leftFollow();
+        Serial.println(leftEncoderPulses);
+      }
+      //Switch walls halfway through due to the opening for the U-Turn
+      leftEncoderPulses = 0;
+      rightEncoderPulses = 0;
+      while (leftEncoderPulses < 742 || rightEncoderPulses < 742) {
+        rightFollow();
+        Serial.println(leftEncoderPulses);
+      }
+      FSS_distance = 3;
+    }
+
+    //Decide which turn to do if a turn is detected
+    if (FSS_distance > 1) {
+      leftEncoderPulses = 0;
+      rightEncoderPulses = 0;
+      //Drive straight for a bit due to sensor calibration
+      while (leftEncoderPulses < 150 || rightEncoderPulses < 150) {
+        if (follow[count] == 0) {
+          leftFollow();
+        }
+        else {
+          rightFollow();
+        }
+      }
+      if (turn[count] == 0) {
+        Serial.println("Left 90");
+        leftNinety();
+      }
+      if (turn[count] == 1) {
+        Serial.println("Right 90");
+        rightNinety();
+      }
+      if (turn[count] == 2) {
+        Serial.println("Left 180");
+        leftUTurn();
+      }
+      if (turn[count] == 3) {
+        Serial.println("Right 180");
+        rightUTurn();
+      }
+      cumError = 0;
+      rateError = 0;
+      previous_time = millis();
+      leftEncoderPulses = 0;
+      rightEncoderPulses = 0;
+      //Check if wall follow distance needs to change
+      if (count > levelSwitchInv) {
+        minWallDistanceRight = 40;
+        minWallDistanceLeft = 40;
+      }
+      else {
+        minWallDistanceRight = 70;
+        minWallDistanceLeft = 70;
+      }
+      //Follow the wall after the turn to create a safety buffer if a crash occurs
+      if (count < pathLength - 1) {
+        leftEncoderPulses = 0;
+        rightEncoderPulses = 0;
+        while (leftEncoderPulses < 466 || rightEncoderPulses < 466) {
+          if (follow[count] == 0) {
+            leftFollow();
+          }
+          else {
+            rightFollow();
+          }
+          Serial.println(leftEncoderPulses);
+        }
+      }
+      count++;
+    }
+    //If turn is not detected, just wall follow
+    else {
+      if (follow[count] == 0) {
+        leftFollow();
+      }
+      else {
+        rightFollow();
+      }
+    }
+  }
+
+  //---------------------------------------------------------------------------------------------------------------------------------------
+  //The final straight section before miner release
+  while (leftEncoderPulses < 1100 || rightEncoderPulses < 1100) {
+    if (follow[count] == 0) {
+      leftFollow();
+    }
+    else {
+      rightFollow();
+    }
+  }
+  //Stop
+  analogWrite(leftPWM, 0);
+  analogWrite(rightPWM, 0);
+  delay(500);
+  //Release the miner
+  rServo.write(145);
+  lServo.write(35);
+
+  while (1) { //do nothing for eternity
+  }
+  //fun times :)
+}
